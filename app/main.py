@@ -28,8 +28,21 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
+from .billing import (
+    BillLine,
+    dt_to_us,
+    reconcile,
+    us_to_iso,
+)
 from .manager import JobManager
-from .models import CancelResponse, JobCreate, JobOut, TopologyOut
+from .models import (
+    BillingReconcileIn,
+    BillingReconcileOut,
+    CancelResponse,
+    JobCreate,
+    JobOut,
+    TopologyOut,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -66,13 +79,27 @@ app = FastAPI(
         "- 启动中可取消；取消受理后即使绑核就绪也不会开跑。\n"
         "- 取消 / 绑核失败后，等待子进程退出并回收才释放核；"
         "资源释放后调度器立即唤醒，其他有足够空核的作业照常启动。\n\n"
-        "作业接口同时挂在 `/jobs...` 与 `/api/jobs...` 下，拓扑为 `/topology` 与 `/api/topology`。"
+        "**账单对账**\n"
+        "- `POST /billing/reconcile`：按 UTC 起止核对账单与实际整核租约"
+        "（领核到归还，启动/回收照计，排队未领核不计）。\n"
+        "- 只计算与对账时段重叠的部分，重叠账单行核数相加；"
+        "逐段比较而不是只比总核秒，返回补收 / 冲减行。\n"
+        "- 结束时间留空结到本次取数时刻；超出已观测时段报告无法核对。\n\n"
+        "作业接口同时挂在 `/jobs...` 与 `/api/jobs...` 下，拓扑为 `/topology` 与 `/api/topology`，"
+        "对账为 `/billing/reconcile` 与 `/api/billing/reconcile`。"
     ),
     lifespan=lifespan,
     docs_url=None,  # custom /docs below serves vendored Swagger UI assets
     openapi_tags=[
         {"name": "jobs", "description": "CPU 基准作业的提交、查询与取消"},
         {"name": "system", "description": "健康检查与 CPU/NUMA 拓扑"},
+        {
+            "name": "billing",
+            "description": (
+                "压测账单对账：按实际整核租约（领核到归还）核对账单，"
+                "输出逐段补收/冲减行；并入原账后同一时段复核应无差异。"
+            ),
+        },
     ],
 )
 
@@ -99,6 +126,7 @@ async def custom_swagger_ui_html() -> HTMLResponse:
 
 system_router = APIRouter(tags=["system"])
 jobs_router = APIRouter(tags=["jobs"])
+billing_router = APIRouter(tags=["billing"])
 
 
 @system_router.get("/health", summary="健康检查")
@@ -192,11 +220,67 @@ async def cancel_job(job_id: str) -> CancelResponse:
     )
 
 
+@billing_router.post(
+    "/billing/reconcile",
+    response_model=BillingReconcileOut,
+    summary="对账：核对账单与实际整核租约，给出补收/冲减行",
+)
+async def billing_reconcile(payload: BillingReconcileIn) -> BillingReconcileOut:
+    """Reconcile a submitted bill against the scheduler's actual core leases.
+
+    * Occupancy is counted from lease acquisition to lease release; startup and
+      reclamation intervals count, a job that never acquired cores (queued or
+      rejected) does not.
+    * Only the part of each interval overlapping the requested UTC window is
+      used; overlapping bill lines add their core counts together.
+    * Comparison is piecewise (every segment between breakpoints), not just on
+      total core-seconds.
+    * An empty ``end`` reconciles up to the instant this snapshot was taken.
+    * A window reaching outside what this process has observed cannot be
+      reconciled and is reported as such.
+    """
+    observed_from_us, observed_to_us, segments = manager.lease_snapshot()
+    window_start_us = dt_to_us(payload.start)
+    if payload.end is None:
+        window_end_us = observed_to_us
+        requested_end = us_to_iso(observed_to_us)
+    else:
+        window_end_us = dt_to_us(payload.end)
+        requested_end = us_to_iso(window_end_us)
+    bill = [
+        BillLine(
+            job_id=line.job_id,
+            numa_node=line.numa_node,
+            start_us=dt_to_us(line.start),
+            end_us=dt_to_us(line.end),
+            cores=line.cores,
+        )
+        for line in payload.bill
+    ]
+    result = reconcile(
+        window_start_us=window_start_us,
+        window_end_us=window_end_us,
+        observed_from_us=observed_from_us,
+        observed_to_us=observed_to_us,
+        actual_segments=segments,
+        bill_lines=bill,
+    )
+    logger.info(
+        "billing reconcile start=%s end=%s status=%s corrections=%d verification=%s",
+        result["requested_start"], requested_end, result["status"],
+        len(result["corrections"]),
+        result["verification"]["ok"] if result["verification"] else "n/a",
+    )
+    return BillingReconcileOut(**result)
+
+
 # Mount the same routers under both the canonical prefix and /api.
 app.include_router(system_router)
 app.include_router(system_router, prefix="/api")
 app.include_router(jobs_router)
 app.include_router(jobs_router, prefix="/api")
+app.include_router(billing_router)
+app.include_router(billing_router, prefix="/api")
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)

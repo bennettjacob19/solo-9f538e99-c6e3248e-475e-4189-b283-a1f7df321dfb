@@ -15,6 +15,7 @@ machine topology.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -223,12 +224,21 @@ def discover_topology(
 
 @dataclass
 class CoreLease:
-    """A reservation of whole cores for one job."""
+    """A reservation of whole cores for one job.
+
+    ``acquired_at`` / ``released_at`` are wall-clock epoch seconds and define
+    the occupancy interval used by the billing reconciliation: from the moment
+    the whole cores are reserved (before the benchmark child is spawned) until
+    the moment they are returned to the allocator (after the child has exited
+    and been reaped).  Queued jobs have no lease and therefore no interval.
+    """
 
     job_id: str
     numa_node: int
     cores: list[PhysicalCore]
     released: bool = False
+    acquired_at: float = field(default_factory=time.time)
+    released_at: float | None = None
 
     @property
     def cpus(self) -> list[int]:
@@ -316,6 +326,7 @@ class CoreAllocator:
         if lease.released:
             return
         lease.released = True
+        lease.released_at = time.time()
         for core in lease.cores:
             self.free.setdefault(lease.numa_node, set()).add(core.key)
         self.held_by_job.pop(lease.job_id, None)

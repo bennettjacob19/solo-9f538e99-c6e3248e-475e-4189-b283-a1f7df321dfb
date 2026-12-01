@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import settings
+from .billing import LeaseSegment, epoch_to_us, us_to_iso
 from .models import JobOut
 from .topology import CoreLease, CoreAllocator, Topology, discover_topology
 
@@ -100,6 +101,9 @@ class JobManager:
         self._scheduler_task: asyncio.Task | None = None
         self._runner_tasks: set[asyncio.Task] = set()
         self._closing = False
+        # Billing can only be reconciled from the instant this process started
+        # observing leases; earlier periods are unknown to us.
+        self._observed_from = time.time()
 
     # ------------------------------------------------------------------ lifespan
     async def start(self) -> None:
@@ -189,7 +193,54 @@ class JobManager:
             created_at=job.created_at,
             started_at=job.started_at,
             finished_at=job.finished_at,
+            lease_acquired_at=(
+                us_to_iso(epoch_to_us(job.lease.acquired_at)) if job.lease else None
+            ),
+            lease_released_at=(
+                us_to_iso(epoch_to_us(job.lease.released_at))
+                if job.lease is not None and job.lease.released_at is not None
+                else None
+            ),
             events=[JobEvent(**e) for e in job.events] if include_events else [],
+        )
+
+    # ------------------------------------------------------------------ billing
+    def lease_snapshot(self) -> tuple[int, int, list[LeaseSegment]]:
+        """Atomic occupancy snapshot for billing reconciliation.
+
+        All leases are read in one synchronous pass on the event-loop thread, so
+        the returned segments describe the same instant: a job that acquires or
+        releases cores concurrently either appears with its new interval or
+        with its old one, never as a half-updated row.  Jobs still holding
+        their cores are open-ended at ``snapshot``; queued jobs never held any
+        and are absent; failed dispatch rejections never held any either.
+        """
+        snapshot = time.time()
+        segments: list[LeaseSegment] = []
+        for job in self._jobs.values():
+            lease = job.lease
+            if lease is None:
+                continue
+            start = lease.acquired_at
+            end = lease.released_at if lease.released_at is not None else snapshot
+            if end < start:
+                end = start
+            segments.append(
+                LeaseSegment(
+                    job_id=job.id,
+                    numa_node=lease.numa_node,
+                    start_us=epoch_to_us(start),
+                    end_us=epoch_to_us(end),
+                    cores=len(lease.cores),
+                    state=job.state,
+                    released=lease.released,
+                    open_ended=lease.released_at is None,
+                )
+            )
+        return (
+            epoch_to_us(self._observed_from),
+            epoch_to_us(snapshot),
+            segments,
         )
 
     # ------------------------------------------------------------------ submit

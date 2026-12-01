@@ -1,0 +1,57 @@
+Billing self-test against http://127.0.0.1:8020 (python 3.11.2)
+health: {"status": "ok", "service": "cpu-whole-core-scheduler", "version": "1.0.0", "time": "2026-12-01T19:58:29+00:00", "active_jobs": 0, "queued_jobs": 0, "eligible_whole_cores": 6}
+eligible whole cores for holder test: 6
+
+== 0. /docs 与 OpenAPI 中的对账路由 ==
+[PASS] OpenAPI 暴露 /billing/reconcile 与 /api/billing/reconcile — status=200, missing=[]
+[PASS] GET /docs 返回 Swagger 页面（可在 /docs 演示对账） — status=200 bytes=891
+
+== 1. 总核秒相同但时段有差：逐段识别 ==
+[PASS] 作业跑完且已释放整核 — state=succeeded reason=None
+[PASS] 作业回传租约起止（领核到归还） — acquired=2026-12-01T19:58:29.347056+00:00 released=2026-12-01T19:58:30.625888+00:00
+[PASS] 对账接口返回 200 / status=ok — status=200 body={'status': 'ok', 'reason': None, 'requested_start': '2026-12-01T19:58:29.347056+00:00', 'requested_end': '2026-12-01T19:58:31.025888+00:00', 'reconciled_start': '2026-12-01T19:58:29.347056+00:00', 're
+[PASS] 账单总核秒与实际总核秒相同（只看总量会被骗） — bill=1.278832 actual=1.278832
+[PASS] 逐段核对后仍给出 2 条补正（补收 + 冲减） — [{"job_id": "e4ca7c17fc2b", "numa_node": 0, "start": "2026-12-01T19:58:29.347056+00:00", "end": "2026-12-01T19:58:29.747056+00:00", "cores": 1, "kind": "补收", "core_seconds": 0.4}, {"job_id": "e4ca7c17fc2b", "numa_node": 0, "start": "2026-12-01T19:58:30.625888+00:00", "end": "2026-12-01T19:58:31.025888+00:00", "cores": -1, "kind": "冲减", "core_seconds": -0.4}]
+[PASS] 补正行合计核秒为 0，并入原账后复核无差异 — {"ok": true, "merged_bill_line_count": 3, "residual_segments": [], "residual_core_seconds": 0.0}
+[PASS] 同一账单/同一时段重复对账结果一致 — status=200
+
+== 2. 启动中取消：占核照计，漏收补收 ==
+[PASS] 取消在启动/运行阶段受理 — status=200 state_at_cancel=starting
+[PASS] 作业终态 cancelled 且先回收后释放 — state=cancelled events=['accepted', 'cores_allocated', 'child_spawning', 'child_spawned', 'affinity_bound', 'cancel_requested', 'cancel_before_gate', 'child_reaped', 'cores_released', 'terminal']
+[PASS] 取消作业仍记录了非零占核时段（启动/回收照计） — acquired=2026-12-01T19:58:31.341098+00:00 released=2026-12-01T19:58:31.358393+00:00 occupied=0.017s
+[PASS] 漏收的取消作业得到 1 条补收行 — [{"job_id": "8fd5a20a9ffe", "numa_node": 0, "start": "2026-12-01T19:58:31.341098+00:00", "end": "2026-12-01T19:58:31.358393+00:00", "cores": 1, "kind": "补收", "core_seconds": 0.017295}]
+[PASS] 补收行时段与租约时段一致 — correction={'job_id': '8fd5a20a9ffe', 'numa_node': 0, 'start': '2026-12-01T19:58:31.341098+00:00', 'end': '2026-12-01T19:58:31.358393+00:00', 'cores': 1, 'kind': '补收', 'core_seconds': 0.017295}
+[PASS] 复核后无差异 — {"ok": true, "merged_bill_line_count": 1, "residual_segments": [], "residual_core_seconds": 0.0}
+
+== 3. 把补正行并入原账后按同一时段复核 ==
+[PASS] 并入补收行后再次对账无任何补正行 — []
+[PASS] 复核 verification.ok=true 且 residual=0 — {"ok": true, "merged_bill_line_count": 1, "residual_segments": [], "residual_core_seconds": 0.0}
+[PASS] 合并后账单总核秒等于实际总核秒 — {"bill_core_seconds": 0.017295, "actual_core_seconds": 0.017295, "delta_core_seconds": 0.0, "correction_core_seconds": 0.0}
+
+== 4. 重叠账单行相加 / 冲减 / 部分漏收 ==
+[PASS] 重叠账单行核数相加后与实际一致（无补正） — []
+[PASS] 重叠行叠加后总核秒匹配 — {"bill_core_seconds": 2.657854, "actual_core_seconds": 2.657854, "delta_core_seconds": 0.0, "correction_core_seconds": 0.0}
+[PASS] 不存在的作业行被整段冲减（-3 核） — [{"job_id": "no-such-job-0000", "numa_node": 0, "start": "2026-12-01T19:58:31.395691+00:00", "end": "2026-12-01T19:58:32.724618+00:00", "cores": -3, "kind": "冲减", "core_seconds": -3.986781}]
+[PASS] 只计了前半段时对后半段补收 2 核 — [{"job_id": "d6278feb968a", "numa_node": 0, "start": "2026-12-01T19:58:32.060155+00:00", "end": "2026-12-01T19:58:32.724618+00:00", "cores": 2, "kind": "补收", "core_seconds": 1.328926}]
+[PASS] 账单里已有的负核数（冲减）行按净额核对，缺额补 1 核 — [{"job_id": "d6278feb968a", "numa_node": 0, "start": "2026-12-01T19:58:31.395691+00:00", "end": "2026-12-01T19:58:32.724618+00:00", "cores": 1, "kind": "补收", "core_seconds": 1.328927}]
+
+== 5. 超出已观测时段：报告无法核对 ==
+[PASS] 基线响应带出已观测起止 — observed_from=2026-12-01T19:58:26.701216+00:00 observed_to=2026-12-01T19:58:32.749602+00:00
+[PASS] 对账起点早于服务已观测起点 -> cannot_reconcile — "对账起点 2026-12-01T19:58:21.701216+00:00 早于本服务已观测起点 2026-12-01T19:58:26.701216+00:00，超出可核对时段，无法核对"
+[PASS] 无法核对时不下发补正行 — corrections=[]
+[PASS] 对账终点晚于本次取数时刻 -> cannot_reconcile — "对账终点 2026-12-01T20:00:32.752580+00:00 晚于本次取数时刻 2026-12-01T19:58:32.753607+00:00，超出本服务已观测时段，无法核对"
+
+== 6. 结束留空结到取数时刻 / 运行中照常领还 / 排队未领核不计 ==
+[PASS] 长作业已进入 running 且持有全部整核 — state=running allocated=6 events_tail=['start_gate_opened', 'benchmark_running']
+[PASS] 资源耗尽后的作业处于 queued 且无租约 — state=queued lease_acquired_at=None
+[PASS] 结束留空 -> 结到本次取数时刻 — reconciled_end=2026-12-01T19:58:33.044266+00:00 observed_to=2026-12-01T19:58:33.044266+00:00
+[PASS] 运行中作业按 open_ended 计入到取数时刻 — {"job_id": "982c32d2ff13", "numa_node": 0, "start": "2026-12-01T19:58:32.756584+00:00", "end": "2026-12-01T19:58:33.044266+00:00", "cores": 6, "state": "running", "released": false, "open_ended": true}
+[PASS] 排队作业未领核 -> 不进入实际占核段 — actual_ids=['982c32d2ff13']
+[PASS] 运行中占核作业的漏收产生补收行 — correction_job_ids=['982c32d2ff13']
+[PASS] 对账期间作业照常取消 — status=200
+[PASS] 排队作业随后领核并跑完（租约从领核时开始） — state=succeeded waiter_acquired=2026-12-01T19:58:33.110037+00:00 holder_released=2026-12-01T19:58:33.109911+00:00
+[PASS] 按排队作业实际领核时段对账无差异 — actual_ids=['67ea64fb5eb9'] corrections=[]
+
+====================================================================
+BILLING SELF-TEST SUMMARY: 36 passed, 0 failed, elapsed 5.1s
+report written to evidence/billing_selftest_report.json

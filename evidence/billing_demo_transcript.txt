@@ -1,0 +1,130 @@
+# 1) POST /api/jobs  (2 物理整核, 1s)
+{
+  "id": "f84c0a89ff6a",
+  "state": "queued"
+}
+
+# 2) GET /api/jobs/{id} 终态：实际绑定 CPU 与整核租约起止（UTC）
+{
+  "id": "f84c0a89ff6a",
+  "state": "succeeded",
+  "numa_node": 0,
+  "allocated_cores": [
+    {
+      "numa_node": 0,
+      "package_id": 0,
+      "core_id": 0,
+      "logical_cpus": [
+        0,
+        1
+      ]
+    },
+    {
+      "numa_node": 0,
+      "package_id": 0,
+      "core_id": 1,
+      "logical_cpus": [
+        2,
+        3
+      ]
+    }
+  ],
+  "bound_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "lease_acquired_at": "2026-12-01T19:58:34.486479+00:00",
+  "lease_released_at": "2026-12-01T19:58:35.818476+00:00"
+}
+
+# 3) POST /api/billing/reconcile  账单时段整体后移 0.4s（总核秒相同）
+{
+  "status": "ok",
+  "reconciled_start": "2026-12-01T19:58:34.486479+00:00",
+  "reconciled_end": "2026-12-01T19:58:36.218476+00:00",
+  "totals": {
+    "bill_core_seconds": 2.663994,
+    "actual_core_seconds": 2.663994,
+    "delta_core_seconds": 0.0,
+    "correction_core_seconds": 0.0
+  },
+  "corrections": [
+    {
+      "job_id": "f84c0a89ff6a",
+      "numa_node": 0,
+      "start": "2026-12-01T19:58:34.486479+00:00",
+      "end": "2026-12-01T19:58:34.886479+00:00",
+      "cores": 2,
+      "kind": "补收",
+      "core_seconds": 0.8
+    },
+    {
+      "job_id": "f84c0a89ff6a",
+      "numa_node": 0,
+      "start": "2026-12-01T19:58:35.818476+00:00",
+      "end": "2026-12-01T19:58:36.218476+00:00",
+      "cores": -2,
+      "kind": "冲减",
+      "core_seconds": -0.8
+    }
+  ],
+  "verification": {
+    "ok": true,
+    "merged_bill_line_count": 3,
+    "residual_segments": [],
+    "residual_core_seconds": 0.0
+  }
+}
+
+# 4) 把补收/冲减行并入原账后，按同一时段复核
+{
+  "bill_lines_after_merge": 3,
+  "corrections": [],
+  "totals": {
+    "bill_core_seconds": 2.663994,
+    "actual_core_seconds": 2.663994,
+    "delta_core_seconds": 0.0,
+    "correction_core_seconds": 0.0
+  },
+  "verification": {
+    "ok": true,
+    "merged_bill_line_count": 3,
+    "residual_segments": [],
+    "residual_core_seconds": 0.0
+  }
+}
+
+# 5) 漏收：账单为空，按实际租约时段补收
+{
+  "corrections": [
+    {
+      "job_id": "f84c0a89ff6a",
+      "numa_node": 0,
+      "start": "2026-12-01T19:58:34.486479+00:00",
+      "end": "2026-12-01T19:58:35.818476+00:00",
+      "cores": 2,
+      "kind": "补收",
+      "core_seconds": 2.663994
+    }
+  ],
+  "verification": {
+    "ok": true,
+    "merged_bill_line_count": 1,
+    "residual_segments": [],
+    "residual_core_seconds": 0.0
+  }
+}
+
+# 6) 对账起点早于服务已观测时段 -> 无法核对
+{
+  "status": "cannot_reconcile",
+  "reason": "对账起点 2026-12-01T00:00:00.000000+00:00 早于本服务已观测起点 2026-12-01T19:58:26.701216+00:00，超出可核对时段，无法核对"
+}
+
+# 7) 结束时间留空 -> 结到本次取数时刻
+{
+  "reconciled_end": "2026-12-01T19:58:36.467400+00:00",
+  "observed_to": "2026-12-01T19:58:36.467400+00:00"
+}

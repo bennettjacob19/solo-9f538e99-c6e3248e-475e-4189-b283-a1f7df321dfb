@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Native (non-Docker) verification path for environments without Docker.
-# Creates .venv if needed, runs topology/scheduler unit tests, starts uvicorn
-# on 127.0.0.1:8010 with a 250ms start-gate delay (deterministic cancel race),
-# and runs scripts/selftest.py against it.
+# Creates .venv if needed, runs topology/scheduler/billing unit tests, starts
+# uvicorn on 127.0.0.1:8010 with a 250ms start-gate delay (deterministic
+# cancel race), and runs the scheduler + billing e2e self-tests against it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,3 +43,7 @@ done
 
 .venv/bin/python scripts/selftest.py --base-url "${BASE_URL}" \
   --cancel-iterations 3 --report /tmp/cpu-sched-selftest-report.json
+
+echo "== billing reconciliation e2e =="
+.venv/bin/python scripts/billing_selftest.py --base-url "${BASE_URL}" \
+  --report /tmp/cpu-sched-billing-report.json

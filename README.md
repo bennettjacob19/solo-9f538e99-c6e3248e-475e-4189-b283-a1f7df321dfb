@@ -20,7 +20,8 @@
 | 取消/绑核失败后等子进程退出并回收才腾核 | `_reap_and_release`：SIGTERM→SIGKILL 进程组 → `proc.wait()` 回收 → `allocator.release` | 事件时间戳 `child_reaped ≤ cores_released` |
 | 有足够空核的其他作业照常启动 | 调度扫描队列时派发所有当前可容纳的作业，队头不阻塞；释放即唤醒 | 超售排队用例 Q2 采样到 `queued` 后启动 |
 | Docker Compose 启动，从 /docs 试跑 | `Dockerfile` + `docker-compose.yml`；`/docs` 与 Swagger 资源已 vendored，离线可用 | YAML/路由/原生等价运行验证（本沙箱无 Docker，见 §8） |
-| 交付前核对、自测并发分核与启动中取消、写明结果与未完成项 | `scripts/selftest.py`、`tests/`、`evidence/`、本文件 §7 | 单测 12/12；e2e 75/75 + 62/62 + 48/48 + 掩码边界 |
+| 交付前核对、自测并发分核与启动中取消、写明结果与未完成项 | `scripts/selftest.py`、`tests/`、`evidence/`、本文件 §7 | 单测 26/26；e2e 75/75 + 62/62 + 48/48 + 掩码边界 |
+| 账单对账：按 UTC 起止核对、逐段补收/冲减、并入复核无差异 | `app/billing.py` + `POST /api/billing/reconcile`（§5.1） | 对账单测 14/14；对账 e2e 36/36（§7.8） |
 
 ---
 
@@ -55,6 +56,31 @@ docker compose down
 
   当掩码只包含每个物理核的部分兄弟线程时，该核不可分配；
   请求核数超过任一 NUMA 节点可凑整核数时，作业会以 `failed` + 中文原因返回。
+
+### 2.1 在 /docs 演示账单对账
+
+`docker compose up --build -d` 后打开 `http://<压测机IP>:8000/docs`：
+
+1. `POST /api/jobs` 先跑几个作业（示例体见 §3），从 `GET /api/jobs/{id}`
+   拿到每份作业的 `lease_acquired_at/lease_released_at`（UTC）；
+2. 调 `POST /api/billing/reconcile` → Try it out，填 UTC 对账起止与账单行
+   （字段说明见 §5.1），示例：
+
+   ```json
+   {
+     "start": "<租约起点>",
+     "end": "<租约终点>",
+     "bill": [
+       {"job_id": "<作业号>", "numa_node": 0,
+        "start": "<账单起>", "end": "<账单止>", "cores": 1}
+     ]
+   }
+   ```
+
+3. 响应里看 `reconciled_start/reconciled_end`（实际核对起止）、
+   `corrections[]`（逐行补收/冲减）与 `verification`（并入原账复核结果）。
+   `end` 留空即结到本次取数时刻；超出已观测时段会返回
+   `status=cannot_reconcile` 与中文原因。
 
 ---
 
@@ -212,11 +238,80 @@ cancelled         failed / cancelled  cancelled
 | `GET /jobs`、`GET /api/jobs` | 作业列表（最新在前，摘要不含事件） |
 | `GET /jobs/{id}`、`GET /api/jobs/{id}` | 作业详情（含 `events`、绑定 CPU、ops/s、原因）；未知 id → 404 |
 | `POST /jobs/{id}/cancel`、`POST /api/jobs/{id}/cancel` | 取消，返回 `{cancel_accepted, message, job}`；未知 id → 404 |
+| `POST /billing/reconcile`、`POST /api/billing/reconcile` | 压测账单对账：核对账单与实际整核租约，逐段输出补收/冲减行（见 §5.1） |
 
 作业对象关键字段：`state`、`cancel_requested`、`numa_node`、
 `allocated_cores[]`（含每个核的 `logical_cpus`）、`bound_cpus[]`、`pid`、
 `ops_per_second`、`total_operations`、`elapsed_seconds`、
-`failure_reason`、`created_at/started_at/finished_at`、`events[]`。
+`failure_reason`、`created_at/started_at/finished_at`、
+`lease_acquired_at/lease_released_at`（整核租约起止，UTC）、`events[]`。
+
+### 5.1 账单对账 `POST /api/billing/reconcile`
+
+值班员在 `/docs` 里填 **UTC 对账起止时间** 与 **账单行** 提交，服务按
+**实际领核到归还** 的整核租约逐段核对，返回应追加的补收 / 冲减行。
+
+请求体：
+
+```json
+{
+  "start": "2026-12-01T16:16:31+00:00",
+  "end":   "2026-12-01T16:20:00+00:00",
+  "bill": [
+    {"job_id": "7d6add9333de", "numa_node": 0,
+     "start": "2026-12-01T16:16:31+00:00",
+     "end":   "2026-12-01T16:16:33+00:00",
+     "cores": 3}
+  ]
+}
+```
+
+- `end` 留空（或省略）→ 结到**本次取数时刻**（响应里的 `observed_to`）。
+- 每行 = 作业号、NUMA 节点、UTC 占用起止、**带正负号的整核数**；
+  负核数是账单里已有的冲减行，按净额参与核对。
+- 兼容别名：`job` / `node` / `from` / `to` / `core_count`、`window_start` /
+  `window_end`；无时区的时间按 UTC 解释。参数非法（结束早于开始、
+  核数非整数等）返回 422。
+
+核对规则（与需求逐条对应）：
+
+| 需求 | 实现 |
+|---|---|
+| 按领核到归还核对，启动/回收照计 | 租约区间 = `cores_allocated`（分配即计时，早于 spawn）→ `cores_released`（子进程回收之后）；`GET /jobs/{id}` 直接回传 `lease_acquired_at/lease_released_at` |
+| 排队未领核不计 | 排队作业没有租约，`lease_acquired_at` 为空，不进入实际占核段 |
+| 只算与对账时段重叠部分 | 账单行与租约段都先按对账窗口裁剪再比较 |
+| 重叠账单行核数相加 | 每行按 `(作业号, NUMA)` 累加成核数函数，再做差 |
+| 总核秒相同也要逐段核对 | 比较两个分段常值函数在**所有断点之间**的差，而不是只比总核秒 |
+| 回包给实际核对起止与补正行 | `reconciled_start/reconciled_end` + `corrections[]`（`kind` 为补收/冲减，含 `core_seconds`）|
+| 并入原账后同一时段复核无差异 | 响应自带 `verification`：把补正行并入原账在窗口内重新逐段比对，`residual_segments=[]`、`residual_core_seconds=0` |
+| 超出已观测时段报告无法核对 | `status=cannot_reconcile` + 中文 `reason`，不给补正行 |
+| 整份账按同一时刻的租约核对，期间照常领还 | 一次同步扫描取一个 `observed_to` 快照；仍占用的租约 `open_ended=true` 计到该时刻，其余作业照常领核/归还 |
+
+响应要点（实测，完整实录见 `evidence/billing_demo_transcript.txt`）：
+
+```json
+{
+  "status": "ok",
+  "requested_start": "...", "requested_end": "...",
+  "reconciled_start": "2026-12-01T19:47:21.626962+00:00",
+  "reconciled_end":   "2026-12-01T19:47:23.316975+00:00",
+  "observed_from": "...", "observed_to": "...",
+  "totals": {"bill_core_seconds": 2.580026, "actual_core_seconds": 2.580026,
+             "delta_core_seconds": 0.0, "correction_core_seconds": 0.0},
+  "corrections": [
+    {"job_id": "bf6c4b86e87b", "numa_node": 0, "start": "...21.626962",
+     "end": "...22.026962", "cores": 2, "kind": "补收", "core_seconds": 0.8},
+    {"job_id": "bf6c4b86e87b", "numa_node": 0, "start": "...22.916975",
+     "end": "...23.316975", "cores": -2, "kind": "冲减", "core_seconds": -0.8}
+  ],
+  "verification": {"ok": true, "merged_bill_line_count": 3,
+                   "residual_segments": [], "residual_core_seconds": 0.0}
+}
+```
+
+上例账单时段整体后移 0.4 s，**总核秒相同**，逐段核对仍发现前段漏收、
+后段多收，补正净额为零；并入原账后复核无差异。服务重启后历史租约清空，
+`observed_from` 为本次进程启动时刻，更早的时段会返回无法核对。
 
 ---
 
@@ -260,15 +355,20 @@ Linux 7.0.0-31-generic，Python 3.11.2，依赖锁定
 ### 7.1 自动化测试
 
 ```bash
-# 单元 / 调度规则测试（12 个，含合成 sysfs 多 NUMA、掩码资格、分配器、
-# 进程级开闸前取消、运行中取消回归）
+# 单元 / 调度规则测试（26 个，含合成 sysfs 多 NUMA、掩码资格、分配器、
+# 进程级开闸前取消、运行中取消回归，以及 14 个对账时间数学测试）
 .venv/bin/python -m unittest discover -s tests -v
 
 # 端到端自测（stdlib urllib，对任意已运行的服务）
 .venv/bin/python scripts/selftest.py --base-url http://127.0.0.1:8000 \
     --cancel-iterations 3 --report evidence/selftest_final_report.json
 
-# 一键原生验证（建 venv、装依赖、起 8010 带 250ms 闸门延迟、跑 e2e）
+# 对账端到端自测（36 项：逐段补正、启动中取消、并入复核、重叠行、
+# 冲减、无法核对、留空结束、排队不计）
+.venv/bin/python scripts/billing_selftest.py --base-url http://127.0.0.1:8000 \
+    --report evidence/billing_selftest_report.json
+
+# 一键原生验证（建 venv、装依赖、起 8010 带 250ms 闸门延迟、跑两组 e2e）
 bash scripts/run_native_selftest.sh
 ```
 
@@ -283,6 +383,9 @@ bash scripts/run_native_selftest.sh
   —— `taskset -c 0-3` 掩码：**48/48 PASS**。
 - `selftest_delay250_report.json` —— 首轮 72/72（脚本加固前）。
 - `demo_transcript.txt` —— README 风格 curl/API 演示实录。
+- `billing_selftest_report.json` —— 对账 e2e：**36/36 PASS，耗时 5.1 s**。
+- `billing_demo_transcript.txt` —— 对账 /docs 演示实录（逐段补正、并入复核、
+  漏收补收、无法核对、留空结束）。
 
 ### 7.2 并发分核实测（最终轮，两作业各申请 3 物理核）
 
@@ -350,6 +453,42 @@ bash scripts/run_native_selftest.sh
   `Dockerfile` 基于 `python:3.11-slim-bookworm`，先装依赖再拷 `app/`
   （含 vendored 静态资源），CMD 与本机验证所用 uvicorn 命令一致。
 
+### 7.8 账单对账实测（本轮新增，端口 8020，闸门延迟 250 ms）
+
+`python scripts/billing_selftest.py --report evidence/billing_selftest_report.json`
+—— **36/36 PASS，耗时 5.1 s**。同轮回归原调度 e2e **75/75 PASS**（3 轮取消，
+`evidence/selftest_e2e_recheck_port8020.log`），单测 **26/26 PASS**
+（原有 12 + 对账 14）。
+
+关键用例与实测值（本轮最终运行）：
+
+| 用例 | 实测 |
+|---|---|
+| 总核秒相同但时段整体后移 0.4 s | 账单/实际均为 1.281990 核秒，仍给出 2 条补正：前段 `+1` 核（0.4 s，补收）、后段 `-1` 核（0.4 s，冲减），并入后复核 `residual=[]` |
+| 启动中取消（`cancel_before_gate`） | 租约 `19:53:49.177916 → 19:53:49.199068`（0.021 s）仍计费；空账单得到 1 条 `+1` 核补收，时段与租约完全一致 |
+| 补正行并入原账再对账 | 补正行 `[]`，`verification.ok=true`，账单/实际核秒相等 |
+| 重叠账单行 | 两条 1 核重叠行 → 合计 2 核，与实际一致，无补正 |
+| 不存在的作业行 | 整段冲减 `-3` 核（冲减） |
+| 只计前半段 | 后半段补收 `+2` 核，起点恰为中点 |
+| 账单自带 `-1` 核冲减行 | 按净额核对，补 `+1` 核 |
+| 起点早于已观测 / 终点晚于取数时刻 | 均 `status=cannot_reconcile`，中文原因，`corrections=[]` |
+| 结束时间留空 | `reconciled_end == observed_to`；运行中 6 核作业 `open_ended=true` 计到该时刻并补收 |
+| 排队作业 | `lease_acquired_at=null`，不进入实际占核段；释放后另一起作业按新租约时段对账无差异 |
+
+实现要点：
+
+- 租约起止在分配器里记录：`CoreAllocator.allocate` 打 `acquired_at`（早于
+  spawn，因此启动/绑核/开闸窗口计入），`release` 打 `released_at`（在
+  `child_reaped` 之后调用，因此回收窗口也计入）；`GET /jobs/{id}` 以 UTC
+  微秒回传 `lease_acquired_at/lease_released_at`。
+- `JobManager.lease_snapshot()` 单次同步扫描取一个 `observed_to` 快照；
+  未释放租约按快照时刻截断并标 `open_ended`。
+- `app/billing.py` 把账单与租约都裁剪到窗口，按 `(作业号, NUMA)` 建核数函数，
+  在所有断点之间逐段做差并合并相邻同差值段，输出带符号补正行；随后把补正行
+  并入原账在窗口内重新比对，结果写入 `verification`。
+- 时间统一用整数微秒（`datetime` 输入，naive 按 UTC），避免浮点边界误差；
+  响应时间戳可直接粘回请求。
+
 ---
 
 ## 8. 未完成项 / 限制
@@ -374,6 +513,13 @@ bash scripts/run_native_selftest.sh
    redoc 资源。
 7. ops/s 是内置混合基准的相对指标，且本次实测受沙箱 2 核 cgroup 配额节流，
    报告中的绝对值不能外推为压测机裸跑成绩。
+8. 对账依赖进程内存里的租约历史：服务重启后只能核对重启之后的时段
+   （`observed_from` 即本次进程启动时刻），更早的时段返回
+   `cannot_reconcile`。如需跨重启对账，需要把租约落盘/入库。
+9. 对账以服务记录的**租约区间**为事实来源；服务无法感知在它之外发生的
+   占核（例如别处直接占用同一批 CPU），也不校验账单行的 NUMA 节点是否与
+   作业实际分配节点一致（按 `(作业号, NUMA)` 键分别核对，填错节点会体现为
+   补收 + 冲减的净额调整）。整个过程只读快照，不改动原账单。
 
 ---
 
@@ -391,20 +537,24 @@ bash scripts/run_native_selftest.sh
 │   ├── __init__.py
 │   ├── main.py                # FastAPI 路由、lifespan、本地 /docs、静态资源
 │   ├── config.py              # 环境变量配置
-│   ├── models.py              # Pydantic 请求/响应模型（含字段别名）
+│   ├── models.py              # Pydantic 请求/响应模型（含字段别名、对账模型）
+│   ├── billing.py             # 账单对账：窗口裁剪、逐段比较、补正行与复核
 │   ├── topology.py            # sysfs 拓扑发现、整核资格、CoreAllocator/Lease
-│   ├── manager.py             # 作业状态机、调度扫描、启动闸门、取消/回收/腾核
+│   ├── manager.py             # 作业状态机、调度扫描、启动闸门、取消/回收/腾核、
+│   │                          #   租约快照（供对账）
 │   ├── benchmark.py           # 内置混合 CPU  workload（每逻辑 CPU 进程）
 │   ├── bench_worker.py        # 基准子进程入口（GO 闸门 + 聚合结果）
 │   └── static/swagger/        # vendored Swagger UI 5.20.1（离线 /docs）
 ├── scripts/
 │   ├── selftest.py            # stdlib 端到端自测（并发分核/排队/拒绝/取消竞态）
+│   ├── billing_selftest.py    # stdlib 对账端到端自测（逐段补正/并入复核/无法核对）
 │   └── run_native_selftest.sh # 无 Docker 时的一键原生验证
 ├── tests/
 │   ├── fake_sysfs.py          # 合成 sysfs 树构造器
 │   ├── test_topology.py       # 解析/资格/多 NUMA/分配器单测
+│   ├── test_billing.py        # 对账纯时间数学（窗口/重叠/等总核秒/补正并入）
 │   └── test_scheduler_rules.py# 队列取消、超额拒绝、开闸前/运行中取消回归
-└── evidence/                   # 实测日志、JSON 报告、API 演示实录
+└── evidence/                   # 实测日志、JSON 报告、API/对账演示实录
 ```
 
 ## 10. 原生开发运行（无 Docker 时）
